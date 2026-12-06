@@ -1,0 +1,130 @@
+name: Update Picons
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 5 * * *'
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-picons
+  cancel-in-progress: false
+
+env:
+  SET_TITLE: 220x132 GioppyGio TRS Gold all satellites
+  SET_SIZE: 220x132
+  SET_LOGO_AREA: ''
+  SET_TYPE: ''
+  SET_BACKGROUND: ''
+  SET_SOURCE: GioppyGio TRS Gold https://gioppygio.it/trs-gold.html
+  # The server sometimes presents a wrong certificate to a runner, so retry on any error.
+  CURL_RETRY: --retry 5 --retry-delay 20 --retry-all-errors
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout this repo
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Check source version
+        id: check
+        run: |
+          # One version for all zips: md5 of every ETag (or Last-Modified) in sources.txt order.
+          : > versions.txt
+          grep -v -e '^#' -e '^$' sources.txt > urls.txt
+          while read -r url; do
+            curl -sSfLI $CURL_RETRY -o headers.txt "$url"
+            version=$(tr -d '\r' < headers.txt | grep -i '^etag:' | tail -1 | cut -d' ' -f2-)
+            [ -n "$version" ] || version=$(tr -d '\r' < headers.txt | grep -i '^last-modified:' | tail -1 | cut -d' ' -f2-)
+            [ -n "$version" ] || { echo "No version for $url"; exit 1; }
+            echo "$url $version" >> versions.txt
+          done < urls.txt
+          version=$(md5sum < versions.txt | cut -d' ' -f1)
+          published=""
+          if git fetch -q --depth 1 origin gh-pages 2>/dev/null; then
+            published=$(git show FETCH_HEAD:info/source.version 2>/dev/null || true)
+          fi
+          echo "remote: $version / published: $published"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "${{ github.event_name }}" = "schedule" ] && [ "$version" = "$published" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Sources unchanged, nothing to do."
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install dependencies
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          sudo apt update
+          sudo apt install -y --no-install-recommends --no-install-suggests pngquant
+
+      - name: Download and merge zips
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          mkdir -p zips
+          while read -r url; do
+            curl -sSfL $CURL_RETRY -o "zips/$(basename "$url")" "$url"
+          done < urls.txt
+          du -sh zips
+          python3 -I merge-zips.py zips merged
+
+      - name: Compress picons
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          mkdir -p pages/info
+          find merged -maxdepth 1 -name '*.png' -print0 | xargs -0 -r -P "$(nproc)" -n 50 sh -c '
+            for file; do
+              target="pages/$(basename "$file")"
+              pngquant --force --strip --skip-if-larger --output "$target" -- "$file" || cp "$file" "$target"
+            done' _
+          echo "$(find pages -maxdepth 1 -name '*.png' | wc -l) picons, $(du -sh merged | cut -f1) -> $(du -sh pages | cut -f1)"
+
+      - name: Generate info files
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          cp versions.txt pages/info/sources.txt
+          cd pages
+          find . -maxdepth 1 -name '*.png' -printf '%f\0' | sort -z | xargs -0 md5sum > info/files.md5
+          # Logos are already named like the channels, so no name mapping is needed.
+          : > info/files.map
+          # Picons named after a service reference are only found by the plugin via srefs.map.
+          find . -maxdepth 1 -name '*.png' -printf '%f\n' | sed 's/\.png$//' \
+            | grep -E '^[0-9A-Fa-f]+(_[0-9A-Fa-f]+){9}$' | sort | sed 's/.*/&=&/' > info/srefs.map || true
+          echo "${{ steps.check.outputs.version }}" > info/source.version
+          echo "$(wc -l < info/files.md5) md5 entries, $(wc -l < info/srefs.map) sref entries"
+
+      - name: Write set info
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          sample=prosieben.png
+          [ -f "pages/$sample" ] || sample=""
+          jq -n \
+            --arg id "${GITHUB_REPOSITORY#*/}" \
+            --arg title "$SET_TITLE" \
+            --arg size "$SET_SIZE" \
+            --arg logoArea "$SET_LOGO_AREA" \
+            --arg type "$SET_TYPE" \
+            --arg background "$SET_BACKGROUND" \
+            --arg sample "$sample" \
+            --argjson files "$(find pages -maxdepth 1 -name '*.png' | wc -l)" \
+            --arg updated "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg source "$SET_SOURCE" \
+            '{id: $id, title: $title, size: $size, logoArea: $logoArea, type: $type, background: $background, sample: $sample, files: $files, updated: $updated, source: $source, status: "active"} | with_entries(select(.value != ""))' \
+            > pages/info/set.json
+          cat pages/info/set.json
+
+      - name: Deploy to GitHub Pages
+        if: steps.check.outputs.changed == 'true'
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./pages
+          force_orphan: true
